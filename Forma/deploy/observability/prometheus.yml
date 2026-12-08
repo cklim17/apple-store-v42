@@ -1,0 +1,18 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+rule_files:
+  - /etc/prometheus/alerts.yml
+scrape_configs:
+  - job_name: forma
+    static_configs:
+      - targets: ["identity:8080"]
+        labels: {service: identity}
+      - targets: ["commerce:8080"]
+        labels: {service: commerce}
+      - targets: ["payments:8080"]
+        labels: {service: payments}
+      - targets: ["delivery:8080"]
+        labels: {service: delivery}
+      - targets: ["provider:8080"]
+        labels: {service: provider}

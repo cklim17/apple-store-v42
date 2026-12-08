@@ -1,0 +1,326 @@
+name: forma
+
+x-backend: &backend
+  image: forma/backend:compose
+  build: ./backend
+
+x-telemetry: &telemetry
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://loki:3100/otlp/v1/logs
+
+x-api: &api
+  <<: *backend
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/ready"]
+    interval: 5s
+    timeout: 4s
+    retries: 12
+
+x-pg: &pg
+  image: postgres:16-alpine
+  restart: unless-stopped
+  environment:
+    PGDATA: /var/lib/postgresql/data/shop
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d \"$$POSTGRES_DB\""]
+    interval: 3s
+    timeout: 3s
+    retries: 30
+
+services:
+  broker:
+    image: rabbitmq:4-alpine
+    hostname: broker-0
+    restart: unless-stopped
+    env_file: .local/broker.env
+    volumes: [broker:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 8s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    env_file: .local/redis.env
+    command: ["sh", "-ec", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    volumes: [redis:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mailpit:
+    image: ghcr.io/axllent/mailpit:v1.34.1
+    restart: unless-stopped
+    env_file: .local/mailpit.env
+    environment:
+      MP_WEBROOT: mail
+      MP_DATABASE: /data/mailpit.db
+      MP_MAX_MESSAGES: 200
+    ports: ["127.0.0.1:${MAIL_PORT:-8025}:8025"]
+    volumes: [mailpit:/data]
+
+  catalog-s3:
+    image: ghcr.io/chrislusf/seaweedfs:4.55
+    hostname: catalog-s3-0
+    restart: unless-stopped
+    entrypoint: ["weed"]
+    command: ["mini", "-dir=/data", "-s3.config=/config/identities.json", "-bucket=forma-products", "-master.volumeSizeLimitMB=64"]
+    volumes:
+      - catalog-s3:/data
+      - ./.local/identities.json:/config/identities.json:ro
+
+    healthcheck:
+      test: ["CMD", "nc", "-zw2", "127.0.0.1", "8333"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  upload-catalog:
+    image: forma/catalog-media:compose
+    build: ./catalog
+    env_file: .local/catalog.env
+    environment:
+      S3_ENDPOINT_URL: http://catalog-s3:8333
+    depends_on:
+      catalog-s3: {condition: service_healthy}
+
+  migrate-provider:
+    <<: *backend
+    command: ["alembic", "-n", "provider", "upgrade", "head"]
+    volumes: [provider:/data]
+
+  provider:
+    <<: *api
+    environment:
+      <<: *telemetry
+      SERVICE: provider
+    env_file: .local/provider.env
+    volumes: [provider:/data]
+    depends_on:
+      migrate-provider: {condition: service_completed_successfully}
+
+  pg-identity:
+    <<: *pg
+    env_file: .local/pg-identity.env
+    volumes: [pg-identity:/var/lib/postgresql/data]
+
+  migrate-identity:
+    <<: *backend
+    command: ["alembic", "-n", "identity", "upgrade", "head"]
+    env_file: .local/migrate-identity.env
+    environment:
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@forma.local}
+    depends_on:
+      pg-identity: {condition: service_healthy}
+
+  identity:
+    <<: *api
+    env_file: .local/identity.env
+    environment:
+      <<: *telemetry
+      SERVICE: identity
+      IDENTITY_URL: http://identity:8080
+      AUTH_PUBLIC_ORIGIN: ${AUTH_PUBLIC_ORIGIN:-https://localhost:${PORT:-8443}}
+      AUTH_MAILBOX_URL: ${AUTH_MAILBOX_URL-http://localhost:${MAIL_PORT:-8025}/mail/}
+      AUTH_DEBUG_MAGIC_LINK: ${AUTH_DEBUG_MAGIC_LINK:-0}
+      AUTH_SMTP_HOST: ${AUTH_SMTP_HOST:-mailpit}
+      AUTH_SMTP_PORT: ${AUTH_SMTP_PORT:-1025}
+      AUTH_SMTP_FROM: ${AUTH_SMTP_FROM:-Forma <login@forma.local>}
+      AUTH_SMTP_TLS: ${AUTH_SMTP_TLS:-0}
+      AUTH_SMTP_STARTTLS: ${AUTH_SMTP_STARTTLS:-0}
+      AUTH_SMTP_USER: ${AUTH_SMTP_USER:-}
+    depends_on:
+      migrate-identity: {condition: service_completed_successfully}
+      broker: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  pg-commerce:
+    <<: *pg
+    env_file: .local/pg-commerce.env
+    volumes: [pg-commerce:/var/lib/postgresql/data]
+
+  migrate-commerce:
+    <<: *backend
+    command: ["alembic", "-n", "commerce", "upgrade", "head"]
+    env_file: .local/migrate-commerce.env
+    depends_on:
+      pg-commerce: {condition: service_healthy}
+
+  commerce:
+    <<: *api
+    env_file: [.local/commerce.env, .local/catalog.env]
+    environment:
+      <<: *telemetry
+      SERVICE: commerce
+      IDENTITY_URL: http://identity:8080
+      S3_ENDPOINT_URL: http://catalog-s3:8333
+    depends_on:
+      migrate-commerce: {condition: service_completed_successfully}
+      broker: {condition: service_healthy}
+
+  pg-payments:
+    <<: *pg
+    env_file: .local/pg-payments.env
+    volumes: [pg-payments:/var/lib/postgresql/data]
+
+  migrate-payments:
+    <<: *backend
+    command: ["alembic", "-n", "payments", "upgrade", "head"]
+    env_file: .local/migrate-payments.env
+    depends_on:
+      pg-payments: {condition: service_healthy}
+
+  payments:
+    <<: *api
+    env_file: .local/payments.env
+    environment:
+      <<: *telemetry
+      SERVICE: payments
+      IDENTITY_URL: http://identity:8080
+      TBANK_RETURN_URL: ${AUTH_PUBLIC_ORIGIN:-https://localhost:${PORT:-8443}}/#orders
+    depends_on:
+      migrate-payments: {condition: service_completed_successfully}
+      broker: {condition: service_healthy}
+
+  pg-delivery:
+    <<: *pg
+    env_file: .local/pg-delivery.env
+    volumes: [pg-delivery:/var/lib/postgresql/data]
+
+  migrate-delivery:
+    <<: *backend
+    command: ["alembic", "-n", "delivery", "upgrade", "head"]
+    env_file: .local/migrate-delivery.env
+    depends_on:
+      pg-delivery: {condition: service_healthy}
+
+  delivery:
+    <<: *api
+    env_file: .local/delivery.env
+    environment:
+      <<: *telemetry
+      SERVICE: delivery
+      IDENTITY_URL: http://identity:8080
+    depends_on:
+      migrate-delivery: {condition: service_completed_successfully}
+      broker: {condition: service_healthy}
+
+  frontend:
+    build: ./frontend
+    image: forma/frontend:compose
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+              "--storage.tsdb.retention.time=7d", "--storage.tsdb.retention.size=1GB"]
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+
+  loki:
+    image: grafana/loki:3.5.7
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./deploy/observability/loki.yml:/etc/loki/config.yml:ro
+      - loki:/loki
+
+  tempo:
+    image: grafana/tempo:2.9.0
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/config.yml"]
+    volumes:
+      - ./deploy/observability/tempo.yml:/etc/tempo/config.yml:ro
+      - tempo:/var/tempo
+
+  grafana:
+    image: grafana/grafana:12.3.0
+    restart: unless-stopped
+    env_file: .local/grafana.env
+    environment:
+      GF_SERVER_ROOT_URL: ${AUTH_PUBLIC_ORIGIN:-https://localhost:${PORT:-8443}}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_AUTO_ASSIGN_ORG_ROLE: Viewer
+      GF_AUTH_PROXY_ENABLED: "true"
+      GF_AUTH_PROXY_AUTO_SIGN_UP: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_SIGNOUT_MENU: "true"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./deploy/observability/grafana:/etc/grafana/provisioning:ro
+      - ./deploy/observability/dashboards:/var/lib/forma-dashboards:ro
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+  gateway:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:${PORT:-8443}:8443"]
+    volumes:
+      - ./deploy/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.local/localhost.crt:/tls/tls.crt:ro
+      - ./.local/localhost.key:/tls/tls.key:ro
+    depends_on:
+      grafana: {condition: service_started}
+      frontend: {condition: service_started}
+      identity: {condition: service_healthy}
+      commerce: {condition: service_healthy}
+      payments: {condition: service_healthy}
+      delivery: {condition: service_healthy}
+      provider: {condition: service_healthy}
+      upload-catalog: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "wget", "--no-check-certificate", "-qO", "/dev/null", "https://127.0.0.1:8443/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        echo '0 1 * * * /bin/sh /backup-databases.sh' > /etc/crontabs/root
+        exec crond -f -l 6
+    volumes:
+      - backups:/backups
+      - ./scripts/backup-databases.sh:/backup-databases.sh:ro
+      - ./.local/identity-owner:/run/secrets/identity-owner:ro
+      - ./.local/commerce-owner:/run/secrets/commerce-owner:ro
+      - ./.local/payments-owner:/run/secrets/payments-owner:ro
+      - ./.local/delivery-owner:/run/secrets/delivery-owner:ro
+
+volumes:
+  prometheus:
+  loki:
+  tempo:
+  grafana:
+  backups:
+  pg-identity:
+  pg-commerce:
+  pg-payments:
+  pg-delivery:
+  provider:
+  broker:
+  redis:
+  mailpit:
+  catalog-s3:

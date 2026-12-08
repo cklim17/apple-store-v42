@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Пункты выдачи Яндекс Маркета</title>
+    <style>
+      html, body, #pickup-map { width: 100%; height: 100%; margin: 0; }
+      body { overflow: hidden; }
+      #pickup-map > * { height: 100% !important; }
+    </style>
+  </head>
+  <body>
+    <div id="pickup-map"></div>
+    <script>
+      const source = "https://widget-pvz.dostavka.yandex.net/widget.js?v=2";
+      const city = new URLSearchParams(location.hash.slice(1)).get("city");
+      const reply = (type, point) =>
+        parent.postMessage({ source: "forma-pickup", type, point }, location.origin);
+      function start() {
+        try {
+          window.YaDelivery.createWidget({
+            containerId: "pickup-map",
+            params: {
+              city: city || "Санкт-Петербург",
+              size: { width: "100%", height: document.documentElement.clientHeight + "px" },
+              show_select_button: true,
+              filter: {
+                type: ["pickup_point"],
+                operator_ids: ["market_l4g"],
+                payment_methods: ["already_paid"],
+              },
+            },
+          });
+          reply("ready");
+        } catch {
+          reply("error");
+        }
+      }
+      document.addEventListener("YaNddWidgetPointSelected", (event) => {
+        const { id, address } = event.detail || {};
+        if (id == null || !address) return;
+        reply("selected", {
+          id: String(id),
+          city: address.locality || city || "Санкт-Петербург",
+          full_address: address.full_address,
+        });
+      });
+      document.addEventListener("YaNddWidgetLoad", start, { once: true });
+      const script = document.createElement("script");
+      script.async = true;
+      script.src = source;
+      script.onerror = () => reply("error");
+      document.head.append(script);
+    </script>
+  </body>
+</html>

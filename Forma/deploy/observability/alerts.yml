@@ -1,0 +1,19 @@
+groups:
+  - name: forma
+    rules:
+      - alert: FormaServiceUnavailable
+        expr: up{job="forma"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: Prometheus не получает метрики"
+      - alert: FormaHighServerErrorRate
+        expr: |
+          (
+            sum by (service) (rate(forma_http_requests_total{status=~"5.."}[5m]))
+            / sum by (service) (rate(forma_http_requests_total[5m])) > 0.05
+          ) and sum by (service) (increase(forma_http_requests_total[5m])) >= 20
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: доля ошибок 5xx превышает 5%"

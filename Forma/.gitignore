@@ -1,0 +1,12 @@
+.venv/
+.cache/
+.local/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+
+.ruff_cache/
+
+.env
+backups/

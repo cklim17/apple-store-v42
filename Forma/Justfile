@@ -1,0 +1,19 @@
+default:
+    @just --list
+
+up:
+    bash scripts/deploy.sh
+
+deploy: up
+
+status:
+    docker compose ps -a
+
+mail:
+    @echo 'Локальная почта: http://localhost:8025/mail/ (forma, пароль в .local/mailpit-password)'
+
+check:
+    curl -fsS --cacert .local/localhost.crt https://localhost:${PORT:-8443}/api/commerce/v1/catalog
+
+stop:
+    docker compose stop
